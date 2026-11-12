@@ -1,26 +1,60 @@
-"""Your agent. You may change everything in this file.
+"""Our agent. The harness calls solve(task, model, env) once per project.
 
-The harness calls solve(task, model, env) once per project:
-- task: what the project is, where its workspace is, your tools' help text and the limits
-  (see testagent/run.py, class Task).
-- model: the course model with the project's token budget. Call model.query(messages) as often as
-  you like; it raises LimitsExceeded when the budget is used up. It is the only model you may use.
-- env: a shell in the workspace. env.execute({"command": "ls"}) runs a command there.
+Phases (each one is a separate module so team members can work on them independently):
 
-Write your new tests into tests_new/ in the workspace. Whatever is there when solve() returns is kept.
+1. White-box phase (student/whitebox.py + student/wb_core.py): mutation analysis of the code against
+   its own test suite finds the spots the existing tests do not check; the model writes
+   documentation-based tests for those spots, shown blind, and every test is judged by running it on
+   the current code and on the alternative (differential testing). Only tests that fail now and
+   pass with a one-line fix that keeps all existing tests green are kept. Uses at most
+   `token_share` of the budget (prompts/whitebox.yaml).
+2. Exploration phase: the starter mini-swe-agent loop with the remaining budget. It sees our tools
+   (wb_spots, wb_check, check_tests) on the PATH.
 
-The starter agent below is plain mini-swe-agent: one loop with one prompt. Replace it with whatever
-design you like (several phases, several conversations, your own loop), as long as every model call
-goes through `model`.
+Set WB_DISABLE=1 in the environment to run without the white-box phase (for `testagent.compare`).
 """
 
+import os
+import sys
+import traceback
 from pathlib import Path
 
 import yaml
 from minisweagent.agents.default import DefaultAgent
+from minisweagent.exceptions import LimitsExceeded
+
+
+def _log(task, name: str, text: str) -> None:
+    try:
+        path = Path(task.trajectory_path).parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(text + "\n")
+    except OSError:
+        pass
 
 
 def solve(task, model, env) -> None:
+    student_dir = str(Path(task.student_dir).resolve())
+    if student_dir not in sys.path:
+        sys.path.insert(0, student_dir)
+
+    # ---- phase 1: white-box ---------------------------------------------------------------------
+    if os.environ.get("WB_DISABLE", "") != "1":
+        try:
+            import whitebox
+            summary = whitebox.run_whitebox(task, model, env)
+            _log(task, "phases.log", f"whitebox: {summary['accepted_tests']} tests accepted, "
+                                     f"{summary['tokens']} tokens, {summary['seconds']} s")
+        except LimitsExceeded:
+            return
+        except Exception:
+            _log(task, "phases.log", "whitebox crashed:\n" + traceback.format_exc())
+
+    if model.tokens_left < 20000:
+        return
+
+    # ---- phase 2: exploration (starter loop) ----------------------------------------------------
     prompts = yaml.safe_load((Path(task.student_dir) / "prompts" / "agent.yaml").read_text())
     agent = DefaultAgent(
         model,
@@ -31,11 +65,14 @@ def solve(task, model, env) -> None:
         cost_limit=0,
         output_path=task.trajectory_path,
     )
-    agent.run(
-        project=task.project,
-        package=task.package,
-        summary=task.summary,
-        new_tests_dir=task.new_tests_dir,
-        max_tests=task.max_tests,
-        tools=task.tools,
-    )
+    try:
+        agent.run(
+            project=task.project,
+            package=task.package,
+            summary=task.summary,
+            new_tests_dir=task.new_tests_dir,
+            max_tests=task.max_tests,
+            tools=task.tools,
+        )
+    except LimitsExceeded:
+        pass

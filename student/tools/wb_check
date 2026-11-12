@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""wb_check: judge the tests in tests_new/ by mutation analysis (is a failure a real bug?).
+
+Usage: wb_check [FILE ...]
+
+For every test it reports one verdict:
+  PASSES     passes on the current code, so it cannot reveal a bug (it only agrees with the code).
+  LIKELY BUG fails now, and one small change to one line (shown) makes it pass while every existing
+             test still passes: probably a real bug. Keep the test.
+  SUSPECT    fails now, and no single small change explains it: the expected value or the test is
+             probably wrong. Re-check the documentation, or delete the test (false alarms cost points).
+  BROKEN     errors such as AttributeError/TypeError/ImportError: the test itself is wrong.
+Also reports files the grader would reject. FILE defaults to every tests_new/test_*.py.
+Takes up to ~100 s on large test files.
+"""
+
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import wb_core as wb  # noqa: E402
+
+
+def main() -> int:
+    if "--help" in sys.argv[1:]:
+        print(__doc__.strip())
+        return 0
+    workspace = Path.cwd()
+    files = [Path(a) for a in sys.argv[1:]] or sorted((workspace / wb.NEW_TESTS).glob("test_*.py"))
+    files = [f if f.is_absolute() else workspace / f for f in files]
+    if not files:
+        print("No test files found in tests_new/.")
+        return 1
+    started = time.time()
+    runner = wb.Runner(workspace, wb.find_package(workspace))
+    try:
+        survey = wb.prepare_survey(runner)
+        for path in files:
+            problems = wb.static_problems(path)
+            if problems:
+                print(f"{path.name}: REJECTED by the grader: {'; '.join(problems)}")
+        targets = [f"{wb.NEW_TESTS}/{p.name}" for p in files if not wb.static_problems(p)]
+        if not targets:
+            return 1
+        data = wb.run_new_tests(runner, targets, trace=True)
+        results = data.get("results", {})
+        if data.get("timeout"):
+            print("The tests timed out (110 s). Make them faster.")
+            return 1
+        counts = {"PASSES": 0, "LIKELY BUG": 0, "SUSPECT": 0, "BROKEN": 0}
+        for nodeid, result in sorted(results.items()):
+            if nodeid.startswith("<collection>"):
+                print(f"{nodeid[12:]}: COLLECTION ERROR: {result['message'].strip().splitlines()[-1][:200]}")
+                continue
+            short = nodeid.split("/", 1)[-1]
+            if result["outcome"] in ("passed", "skipped"):
+                counts["PASSES"] += 1
+                continue
+            detail = f"{result.get('type', '')}: {result.get('message', '')}".strip()[:160]
+            if wb.is_test_error(result):
+                counts["BROKEN"] += 1
+                print(f"BROKEN     {short}  ({detail})")
+                continue
+            fix = None
+            if time.time() - started < 95:
+                fix = wb.explain_failure(runner, survey, nodeid, data.get("lines", {}).get(nodeid, []),
+                                         max_runs=30, deadline=started + 95)
+            if fix is not None:
+                counts["LIKELY BUG"] += 1
+                print(f"LIKELY BUG {short}\n           fixed by {fix.file}:{fix.line}  `{fix.before}` -> `{fix.after}`")
+            else:
+                counts["SUSPECT"] += 1
+                print(f"SUSPECT    {short}  ({detail})")
+        print(", ".join(f"{v} {k.lower()}" for k, v in counts.items()))
+    finally:
+        wb.save_survey(runner, survey) if "survey" in locals() else None
+        runner.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

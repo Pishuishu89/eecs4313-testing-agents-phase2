@@ -1,0 +1,100 @@
+# White-box phase prompts and settings (read by student/whitebox.py).
+#
+# The phase never asks the model to trust the current code. Mutation analysis finds the spots that
+# the existing tests do not check; the model sees each spot BLIND, as options A/B/C... in random
+# order (the real line is hidden in the listing), decides from the documentation which option is the
+# intended behaviour, and labels its test with that choice. We then run the test on the current
+# code and on the chosen option: we keep it only if it fails on the current code and passes once
+# that single line is changed to the chosen option.
+
+settings:
+  token_share: 0.6          # share of the project's token budget the white-box phase may use
+  reserve_tokens: 14000     # never start a model call with fewer tokens than this left
+  max_spots_per_prompt: 8   # weak spots shown in one prompt
+  max_source_lines: 130     # source lines shown in one prompt
+  parallel_prompts: 3       # model conversations in flight at once (threads, all through `model`)
+  survey_seconds: 1200      # wall-clock cap for the background mutation survey
+  repair_round: true        # one follow-up turn to fix broken / non-distinguishing tests
+  max_tests_per_spot: 1     # tests kept per weak spot (more only adds false-alarm risk)
+
+system_template: |
+  You are an expert software tester. You write small, precise pytest tests for a Python library.
+  The library contains injected bugs, so the current implementation is NOT a reliable oracle:
+  expected values must come from the documentation, the docstrings, the names and contracts of
+  the API, and well-known Python conventions (how dict, list, set, functools.lru_cache, bisect...
+  behave), worked out by hand on small examples.
+
+instance_template: |
+  # Project `{{project}}`: {{summary}}
+  Import it as `import {{package}}` or `from {{package}} import ...`.
+
+  ## Code
+  Each listing is the real code, except that the lines under question are replaced by a
+  placeholder like `# <S1>`.
+
+  {% for unit in units -%}
+  ### `{{unit.name}}` in {{unit.file}}
+  {% if unit.header %}```python
+  {{unit.header}}
+  ```
+  {% endif %}```python
+  {{unit.source}}
+  ```
+
+  {% endfor -%}
+  ## Questions (one per placeholder)
+  Mutation analysis found that the existing test suite cannot tell these options apart. At some of
+  these spots one option is a bug and another is the intended code; at others the options are
+  equivalent. You are not told which option is in the code now.
+
+  {% for spot in spots -%}
+  S{{spot.number}} (`{{spot.unit}}`, line {{spot.line}}):
+  {% for option in spot.options %}    {{option.letter}}) `{{option.text}}`
+  {% endfor %}
+  {% endfor -%}
+  {% if docs %}## Documentation excerpts
+  {{docs}}
+
+  {% endif -%}
+  ## What to do
+  For each spot S<k>:
+  1. Decide which option gives the documented / intended behaviour. Evidence, strongest first:
+     the documentation and docstrings; standard Python behaviour the API copies (dict, list, set,
+     functools.lru_cache, bisect...); consistency: the same rule (for example when an item counts
+     as expired, or how a counter is updated) is meant to be applied the same way in every
+     method, so compare with the visible sibling code. Never compute an expected value by tracing
+     the current code. If the options behave the same, or you cannot tell, skip the spot.
+  2. Write ONE test that passes with the option you chose and fails with every other option: choose
+     inputs where the options give different results (an exact boundary, an empty or one-element
+     container, a repeated key, an expired time, a default argument...).
+  3. Name it `test_s<k><letter>_<what_it_checks>`, where <letter> is the option you chose
+     (for example `test_s3B_expired_at_exact_deadline`).
+
+  Rules for the tests:
+  - Plain pytest functions (no classes). Assert concrete values you worked out by hand.
+  - Deterministic and fast: for time-based caches pass your own timer (for example a list-backed
+    `lambda: clock[0]`); for random choices pass your own `choice` function.
+  - Only use public API that appears in the code or documentation above.
+  - Do not import os, sys, inspect, pathlib, io, subprocess or importlib, and do not use open, eval
+    or exec: the grader rejects such files.
+
+  Reply with exactly ONE bash tool call that writes the whole file, like this:
+  cat > tests_new/test_draft.py <<'EOF'
+  import {{package}}
+  ...
+  EOF
+
+repair_template: |
+  Your test file was run under each option of the spots. Problems:
+
+  {% for item in problems -%}
+  - `{{item.name}}`: {{item.feedback}}
+  {% endfor %}
+  Fix these tests: re-check the documentation, correct the expected values, inputs or option
+  letter, or delete a test if you are not sure. Keep the naming scheme `test_s<k><letter>_...`.
+  Tests not listed above were fine; you may leave them out of the new file.
+
+  Reply with exactly ONE bash tool call that writes the whole corrected file:
+  cat > tests_new/test_draft.py <<'EOF'
+  ...
+  EOF

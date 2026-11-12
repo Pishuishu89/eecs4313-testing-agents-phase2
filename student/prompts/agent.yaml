@@ -19,6 +19,8 @@ instance_template: |
   ## Rules
 
   - Put all new tests in `{{new_tests_dir}}/`, in files named `test_*.py`. Do not change other files.
+  - `{{new_tests_dir}}/test_00_wb_*.py` were written by our white-box phase and already verified. Do not
+    edit or delete them, and do not write more tests for the lines they mention.
   - A test that fails on the correct code counts against you as a false bug report. Only write a test
     when you are confident about the expected behaviour.
   - Only the first {{max_tests}} tests count.

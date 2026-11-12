@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""wb_spots: list the weak spots of the code: one-token changes that NO existing test detects.
+
+Usage: wb_spots [--function NAME] [--limit N]
+
+Mutation analysis: small variants of every line (flipped comparison, +-1 constant, swapped
+operator, and/or, added/removed `not`) are run against the existing tests that execute that line.
+Variants that survive show where the existing tests check nothing, which is where undetected bugs
+hide. For each spot either the current line or the variant may be the intended code: decide from
+the documentation, then write a test that tells them apart. Results are cached; a first run on a
+big project may stop after ~100 s with partial results (run it again to continue).
+  --function NAME   only spots in functions whose qualified name contains NAME
+  --limit N         show at most N functions (default 25)
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import wb_core as wb  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--function", default="")
+    parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument("--help", action="store_true")
+    args = parser.parse_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    workspace = Path.cwd()
+    runner = wb.Runner(workspace, wb.find_package(workspace))
+    try:
+        survey = wb.run_survey(runner, time_budget=100)
+    finally:
+        runner.close()
+    found = [m for m in wb.survivors(survey) if args.function in m.function]
+    groups = wb.group_by_function(found)
+    total = len(survey.mutants)
+    done = sum(1 for m in survey.mutants if m in survey.status)
+    print(f"{len(found)} surviving variants in {len(groups)} functions "
+          f"({done}/{total} variants analysed{'' if survey.complete else ', run again to continue'}).")
+    ranked = sorted(groups.items(), key=lambda kv: (wb.is_private(kv[0][1]), kv[0][0], kv[1][0].line))
+    for (rel, function), mutants in ranked[:args.limit]:
+        print(f"\n{rel}  {function}")
+        for m in mutants[:8]:
+            tag = "never run by the tests" if survey.status.get(m.id) == "uncovered" else "run but unchecked"
+            print(f"  line {m.line}: `{m.before}`  ->  `{m.after}`   [{tag}]")
+        if len(mutants) > 8:
+            print(f"  ... {len(mutants) - 8} more")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
