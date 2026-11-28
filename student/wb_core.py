@@ -598,6 +598,7 @@ class Runner:
         try:
             env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONHASHSEED"] = "0"  # forked jobs inherit the server's hash seed
             server = subprocess.Popen([sys.executable, "-u", str(self.cache / "wb_server.py")], cwd=self.cache,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       text=True, env=env)
@@ -618,11 +619,13 @@ class Runner:
 
     # -- running --------------------------------------------------------------------------------
     def pytest(self, copy: Path, targets: list[str], *, only: list[str] | None = None, trace: bool = False,
-               stop_first: bool = False, timeout: int = 110, test_timeout: int = 10, order: str = "") -> dict:
+               stop_first: bool = False, timeout: int = 110, test_timeout: int = 10, order: str = "",
+               hashseed: str = "0") -> dict:
         out = copy / ".wb_out.json"
         out.unlink(missing_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
         env.update({
+            "PYTHONHASHSEED": hashseed,
             "PYTHONPATH": os.pathsep.join([str(self.cache), str(copy)]),
             "PYTHONDONTWRITEBYTECODE": "1",
             "WB_OUT": str(out),
@@ -641,7 +644,7 @@ class Runner:
             env.pop("WB_ONLY", None)
         args = ["-q", "-p", "no:cacheprovider", "-p", "wb_plugin", "--rootdir", str(copy), "-c", os.devnull,
                 "-W", "ignore", "--tb=no" if stop_first else "--tb=short"] + (["-x"] if stop_first else []) + targets
-        server = self._server(copy) if self.use_server else None
+        server = self._server(copy) if self.use_server and hashseed == "0" else None
         if server is not None:
             try:
                 server.stdin.write(json.dumps({"cwd": str(copy), "env": env, "args": args, "timeout": timeout,
@@ -871,8 +874,13 @@ def group_by_function(mutants: list[Mutant]) -> dict[tuple[str, str], list[Mutan
 
 def static_problems(path: Path) -> list[str]:
     """Problems the evaluator would reject the whole file for, found without running it."""
+    return source_problems(path.read_text())
+
+
+def source_problems(text: str) -> list[str]:
+    """static_problems for source text."""
     try:
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(text)
     except SyntaxError as error:
         return [f"syntax error on line {error.lineno}: {error.msg}"]
     problems = []
@@ -897,7 +905,7 @@ def is_test_error(result: dict) -> bool:
 
 def run_new_tests(runner: Runner, targets: list[str], mutant: Mutant | None = None, *, trace: bool = False,
                   only: list[str] | None = None, order: str = "", extra: dict[str, str] | None = None,
-                  include_workspace_tests: bool = True) -> dict:
+                  include_workspace_tests: bool = True, hashseed: str = "0") -> dict:
     """Run new tests on the current code, or with one mutant applied, in a private copy.
 
     `extra` maps file names to contents placed in the copy's tests_new/ (drafts never touch the
@@ -913,8 +921,30 @@ def run_new_tests(runner: Runner, targets: list[str], mutant: Mutant | None = No
         for name, content in (extra or {}).items():
             (copy / NEW_TESTS / name).write_text(content)
         with runner.with_mutant(copy, mutant):
-            return runner.pytest(copy, targets, trace=trace, only=only, timeout=110, test_timeout=10, order=order)
+            return runner.pytest(copy, targets, trace=trace, only=only, timeout=110, test_timeout=10, order=order,
+                                 hashseed=hashseed)
     finally:
+        runner.release(copy)
+
+
+def run_script(runner: Runner, script: str, mutant: Mutant | None = None, *, timeout: int = 30,
+               hashseed: str = "0") -> dict:
+    """Run a plain Python script in a private copy, on the current code or with one mutant applied."""
+    copy = runner.acquire()
+    path = copy / ".wb_script.py"
+    try:
+        path.write_text(script)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+        env.update({"PYTHONPATH": str(copy), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": hashseed})
+        with runner.with_mutant(copy, mutant):
+            try:
+                proc = subprocess.run([sys.executable, str(path)], cwd=copy, env=env, capture_output=True,
+                                      text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return {"code": "timeout", "out": "", "err": ""}
+        return {"code": proc.returncode, "out": proc.stdout, "err": proc.stderr[-2000:]}
+    finally:
+        path.unlink(missing_ok=True)
         runner.release(copy)
 
 

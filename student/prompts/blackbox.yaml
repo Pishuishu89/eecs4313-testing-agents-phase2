@@ -1,0 +1,88 @@
+# Prompts and settings for the black-box step (read by student/blackbox.py).
+#
+# The model only lists documented rules in a fixed line format. The computer turns them into
+# Hypothesis tests that run random sequences of operations and check every rule after each step.
+
+settings:
+  passes: 10                # rounds over the classes while budget remains (later rounds ask for new rules)
+  parallel_prompts: 3       # classes worked on at once
+  max_tokens: 3000          # completion cap for one reply
+  max_examples: 100         # Hypothesis examples per test
+  max_steps: 25             # operations per example
+  max_rules: 6              # rules kept per block
+
+system_template: |
+  You are an expert Python tester. You know the Python standard library and the conventions that
+  libraries copy from it (dict, list, set, functools, bisect). You answer with exactly one bash
+  tool call.
+
+rules_template: |
+  # Project `{{project}}`: {{summary}}
+  Import it as `import {{package}}` or `from {{package}} import ...`.
+
+  ## Class `{{cls.name}}` (in {{cls.file}})
+  ```python
+  {{cls.header}}
+  ```
+
+  Public methods:
+  {% for method in cls.methods -%}
+  - `{{method}}`
+  {% endfor %}
+  {% if docs %}## Documentation excerpts
+  {{docs}}
+
+  {% endif -%}
+  {% if previous %}## Rules already tried (write different ones)
+  {% for rule in previous -%}
+  - `{{rule}}`
+  {% endfor %}
+  {% endif -%}
+  ## Task
+  We will test `{{cls.name}}` with random sequences of operations. Describe them in this exact line
+  format (one or two blocks, each starting with SETUP):
+
+  SETUP: <one Python line that creates the object, for example obj = {{package}}.Name(...)>
+  OP: <one Python statement that changes or uses the object; it may use the integers a, b, c>
+  OP: ...
+  RULE: <one Python expression about the object that the documentation says is ALWAYS true>
+  RULE: ...
+
+  Each OP is run many times in a random order, each time with new random values of a, b and c
+  (integers from 0 to 7). After every step, every RULE is checked. The only names you can use
+  are a, b, c, the names created in SETUP, and the project's public names. Names like d, x or
+  key are not defined anywhere.
+
+  Rules for the rules:
+  - A RULE is an invariant: true in every state the OP lines can reach, not a fact about one
+    particular state. Good: `len(obj) <= 3`, `list(obj) == sorted(obj)`,
+    `len(obj) == len(list(obj))`, `all(k in obj for k in list(obj))`. Bad: `a in obj` (a may
+    never have been added), `len(obj) == 4`, `list(obj) == [1, 2]`.
+  - Use only what the documentation, the docstrings and the usual Python conventions promise.
+    Do not guess. Six rules at most; fewer good rules are better than many doubtful ones.
+  - OP lines may raise KeyError, IndexError or ValueError; those are ignored. A RULE that raises
+    an error in some state (for example obj[0] when empty) is skipped in that state.
+  - Deterministic only: no randomness, no real clock. For time-based classes create your own
+    clock in SETUP, for example `clock = [0]; obj = Name(..., timer=lambda: clock[0])`, and add an
+    `OP: clock[0] += a`.
+  - Inside a RULE, use a comprehension to compare against the contents, for example
+    `all(obj[k] == obj.get(k) for k in list(obj))`.
+  - Use only public names (no names starting with `_`). Do not import os, sys or inspect.
+
+  Reply with exactly ONE bash tool call that writes the lines:
+  cat > rules.txt <<'EOF'
+  SETUP: ...
+  OP: ...
+  RULE: ...
+  EOF
+
+repair_template: |
+  Every test built from your lines failed on the current code with an error that looks like a
+  mistake in the lines, not in the library:
+
+  {{error}}
+
+  Correct the lines (same format and rules) and reply with exactly ONE bash tool call:
+  cat > rules.txt <<'EOF'
+  ...
+  EOF

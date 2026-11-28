@@ -1,0 +1,129 @@
+# Prompts and settings for the white-box scenario step (read by student/scenarios.py).
+#
+# The model never writes a test here. It writes a short script that uses the code and prints
+# results; the computer runs that script on the current code and on each small variant of the weak
+# lines. Where the printed results differ, the model is asked, blind, which result the
+# documentation describes, and the computer writes the test from that answer.
+
+settings:
+  max_spots_per_prompt: 6     # weak spots one script is asked to reach
+  parallel_prompts: 4         # units worked on at once (threads, every call goes through `model`)
+  script_max_tokens: 4000     # completion cap for a script reply
+  judge_max_tokens: 3000      # completion cap for a judgement reply
+  confirm: true               # ask a second time, options reshuffled, before keeping a test
+  final_pairwise: true        # then a third time with only today's output and the chosen one
+  require_evidence: true      # every answer must quote the docs or a docstring, checked by code
+  second_round: true          # another script for spots the first script did not reach
+  max_output_lines: 30        # lines of printed output shown per option
+
+system_template: |
+  You are an expert Python tester. You know the Python standard library and the conventions that
+  libraries copy from it (dict, list, set, functools, bisect). You answer with exactly one bash
+  tool call.
+
+script_template: |
+  # Project `{{project}}`: {{summary}}
+  Import it as `import {{package}}` or `from {{package}} import ...`.
+
+  ## Code under study
+  Lines marked `>>` are weak spots: they could be written slightly differently and the existing
+  tests would not notice.
+
+  {% for unit in units -%}
+  ### `{{unit.name}}` in {{unit.file}}
+  {% if unit.header %}```python
+  {{unit.header}}
+  ```
+  {% endif %}```python
+  {{unit.source}}
+  ```
+  {% endfor %}
+  ## Alternatives for the marked lines
+  {% for spot in spots -%}
+  - line {{spot.line}}: `{{spot.current}}` could also be {% for alt in spot.alternatives %}`{{alt}}`{% if not loop.last %} or {% endif %}{% endfor %}
+  {% endfor %}
+  {% if docs %}## Documentation excerpts
+  {{docs}}
+
+  {% endif -%}
+  {% if previous %}## A previous script did not reach these lines
+  It printed the same output for every alternative. Try different inputs or a different call path.
+
+  {% endif -%}
+  ## Task
+  Write a short Python script (at most 40 lines) that calls the PUBLIC API of the project in ways
+  that run the marked lines, and prints the results. Choose inputs where the alternatives above
+  would give different results: exact boundaries, empty and one-element containers, repeated
+  keys, an item at the exact limit, a full cache.
+
+  Rules:
+  - Print one result per line with a short label, for example `print("after add:", list(s))`.
+  - Do not use assert. Do not catch exceptions: if a call fails, that is a result too.
+  - Deterministic: no randomness, no real clock, no sleeping. For anything time based pass your
+    own timer (for example `clock = [0]` and `timer=lambda: clock[0]`).
+  - Do not import os, sys, inspect, io, pathlib, subprocess or importlib; do not use open, eval
+    or exec. Do not read private attributes (names starting with `_`).
+
+  Reply with exactly ONE bash tool call that writes the script:
+  cat > scenario.py <<'EOF'
+  from {{package}} import ...
+  ...
+  EOF
+
+repair_template: |
+  Running your script on the current code failed before it printed anything useful:
+
+  {{error}}
+
+  Fix the script (same rules) and reply with exactly ONE bash tool call that writes it:
+  cat > scenario.py <<'EOF'
+  ...
+  EOF
+
+judge_template: |
+  # Project `{{project}}`: {{summary}}
+
+  ## Code
+  One line of this code is hidden. It is one of the options listed below.
+
+  {% if header %}```python
+  {{header}}
+  ```
+  {% endif %}```python
+  {{source}}
+  ```
+
+  {% if docs %}## Documentation excerpts
+  {{docs}}
+
+  {% endif -%}
+  ## Script that was run
+  ```python
+  {{script}}
+  ```
+
+  ## Options for the hidden line, with what the script printed
+  {% for option in options -%}
+  ### Option {{option.letter}}: `{{option.code}}`
+  ```
+  {{option.output}}
+  ```
+  {% endfor %}
+  Lines marked `<--` differ between the options.
+
+  ## Question
+  Which option gives the behaviour that the documentation, the docstrings and the usual Python
+  conventions describe? Use the names of the API, the docstrings and consistency with the rest of
+  the code shown. Work out the expected result yourself; do not assume any option is the code
+  that exists today. Most hidden lines are already correct, so only pick an option when the
+  documentation or a docstring clearly decides it. If you cannot tell, answer NONE.
+
+  Give as evidence the words, copied exactly, from the documentation excerpts or a docstring
+  above that decide your answer (at least five words in a row). An answer whose evidence is not
+  found there is ignored.
+
+  Reply with exactly ONE bash tool call, for example:
+  cat > answer.txt <<'EOF'
+  ANSWER: B
+  EVIDENCE: Return the number of occurrences of value in the list
+  EOF
