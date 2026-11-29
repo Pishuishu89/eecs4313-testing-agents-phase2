@@ -4,12 +4,13 @@
 # Hypothesis tests that run random sequences of operations and check every rule after each step.
 
 settings:
-  passes: 10                # rounds over the classes while budget remains (later rounds ask for new rules)
-  parallel_prompts: 3       # classes worked on at once
+  passes: 6                 # rounds over weak classes while budget remains
+  parallel_prompts: 2       # classes worked on at once (fewer shallow parallel guesses)
   max_tokens: 3000          # completion cap for one reply
-  max_examples: 100         # Hypothesis examples per test
-  max_steps: 25             # operations per example
-  max_rules: 6              # rules kept per block
+  max_examples: 120         # Hypothesis examples per test
+  max_steps: 30             # operations per example
+  max_rules: 5              # rules kept per block
+  require_weak_ops: true    # when survey lists weak methods, keep only blocks that call one
 
 system_template: |
   You are an expert Python tester. You know the Python standard library and the conventions that
@@ -61,16 +62,19 @@ rules_template: |
 
   Rules for the rules:
   - A RULE is an invariant: true in every state the OP lines can reach, not a fact about one
-    particular state. Good: `len(obj) <= 3`, `list(obj) == sorted(obj)`,
-    `len(obj) == len(list(obj))`, `all(k in obj for k in list(obj))`. Bad: `a in obj` (a may
-    never have been added), `len(obj) == 4`, `list(obj) == [1, 2]`.
-  - Prefer OPS that call the weakly tested methods above (index, count, discard, popitem,
-    expire, irange, and similar). Avoid repeating only `obj[a] = b` / `len(obj)` if those
-    methods are listed.
+    particular state. Good: `list(obj) == sorted(obj)`, `len(obj) == len(list(obj))`,
+    `all(k in obj for k in list(obj))`, `obj.count(a) == list(obj).count(a)`. Bad: `a in obj`
+    alone (a may never have been added), `len(obj) == 4`, `list(obj) == [1, 2]`.
+  - If weakly tested methods are listed above, at least two OP lines MUST call those methods
+    by name (for example `obj.index(a)`, `obj.discard(a)`, `obj.irange(a, b)`, `obj.expire()`,
+    `obj.popitem()`). Do not submit a block that only does `obj[a] = b` / `del obj[a]` /
+    `len(obj)` when weak methods are listed.
+  - Prefer non-trivial invariants about those methods (index/count/bisect/irange/expire/popitem)
+    over only `len(obj) <= maxsize`.
   - If the constructor takes `key=`, use a tiny key in SETUP such as
-    `obj = Name(key=lambda value: -value)` so key-order behavior is exercised.
+    `obj = Name(key=lambda value: abs(value))` so same-key collisions are exercised.
   - Use only what the documentation, the docstrings and the usual Python conventions promise.
-    Do not guess. Six rules at most; fewer good rules are better than many doubtful ones.
+    Do not guess. Five rules at most; fewer good rules are better than many doubtful ones.
   - OP lines may raise KeyError, IndexError or ValueError; those are ignored. A RULE that raises
     an error in some state (for example obj[0] when empty) is skipped in that state.
   - Deterministic only: no randomness, no real clock. For time-based classes create your own

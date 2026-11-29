@@ -109,6 +109,38 @@ def parse_blocks(reply: str | None, max_rules: int, package: str = "") -> list[B
     return [b for b in blocks if b.ops and b.rules]
 
 
+def _method_aliases(name: str) -> set[str]:
+    """Surface forms an OP might use for a method (including common dunder spellings)."""
+    aliases = {name}
+    dunders = {
+        "__getitem__": ("[",),
+        "__setitem__": ("]",),  # paired with [; checked loosely via '[' in OP for set/get
+        "__delitem__": ("del ",),
+        "__contains__": (" in ",),
+        "__len__": ("len(",),
+        "__iter__": ("list(", "tuple(", "for "),
+    }
+    aliases.update(dunders.get(name, ()))
+    return aliases
+
+
+def block_hits_weak_methods(block: Block, weak_methods: list[str], *, minimum: int = 2) -> bool:
+    """True when enough OP lines mention a weakly tested method (or its public spelling)."""
+    if not weak_methods:
+        return True
+    hits = 0
+    for op in block.ops:
+        for method in weak_methods:
+            if method.startswith("__"):
+                if any(token in op for token in _method_aliases(method) if len(token) > 1):
+                    hits += 1
+                    break
+            elif re.search(rf"\.{re.escape(method)}\s*\(", op):
+                hits += 1
+                break
+    return hits >= min(minimum, max(1, len(weak_methods)))
+
+
 # ----------------------------------------------------------------------------------------------
 # Rules to Hypothesis tests
 # ----------------------------------------------------------------------------------------------
@@ -224,14 +256,24 @@ class BlackBox:
             counts[method] = counts.get(method, 0) + 1
         return [name for name, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]]
 
+    def _target_classes(self) -> list[dict]:
+        """Prefer classes that still have unclaimed weak methods; fall back to all public classes."""
+        classes = [c for c in public_classes(self.workspace, self.runner.package) if c["methods"]]
+        classes.sort(key=lambda c: -self._weak_count(c["name"]))
+        focused = [c for c in classes if self._weak_methods(c["name"])]
+        return focused or classes
+
     def run(self) -> dict:
         started = time.time()
-        classes = public_classes(self.workspace, self.runner.package)
-        classes.sort(key=lambda c: -self._weak_count(c["name"]))
-        classes = [c for c in classes if c["methods"]]
+        classes = self._target_classes()
         self.log.note(event="classes", names=[c["name"] for c in classes])
-        parallel = max(1, int(self.settings.get("parallel_prompts", 3)))
-        for _ in range(int(self.settings.get("passes", 2))):
+        parallel = max(1, int(self.settings.get("parallel_prompts", 2)))
+        for round_index in range(int(self.settings.get("passes", 2))):
+            # Recompute each round so newly claimed lines free budget for other classes.
+            classes = self._target_classes()
+            if not classes:
+                break
+            self.log.note(event="pass", round=round_index, names=[c["name"] for c in classes])
             with ThreadPoolExecutor(parallel) as pool:
                 futures = [pool.submit(self._safe, c) for c in classes]
                 for future in futures:
@@ -256,25 +298,31 @@ class BlackBox:
         except Exception as error:
             self.log.note(event="class_error", cls=cls["name"], error=repr(error), trace=traceback.format_exc()[-1500:])
 
-    def _messages(self, cls: dict) -> list[dict]:
+    def _messages(self, cls: dict, weak: list[str]) -> list[dict]:
         base = {"project": self.task.project, "summary": self.task.summary, "package": self.runner.package}
         with self.lock:
             previous = list(self.tried.get(cls["name"], []))
-        weak = self._weak_methods(cls["name"])
         system = Template(self.config["system_template"], undefined=StrictUndefined).render(**base)
         user = Template(self.config["rules_template"], undefined=StrictUndefined).render(
             **base, cls=cls, docs=wb.doc_excerpts(self.workspace, [cls["name"]], limit=1800),
             previous=previous, weak_methods=weak)
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
+    def _filter_blocks(self, blocks: list[Block], weak: list[str]) -> list[Block]:
+        if not weak or not self.settings.get("require_weak_ops", True):
+            return blocks
+        kept = [block for block in blocks if block_hits_weak_methods(block, weak)]
+        return kept
+
     def process(self, cls: dict) -> None:
-        messages = self._messages(cls)
+        weak = self._weak_methods(cls["name"])
+        messages = self._messages(cls, weak)
         max_tokens = int(self.settings.get("max_tokens", 3000))
-        max_rules = int(self.settings.get("max_rules", 6))
+        max_rules = int(self.settings.get("max_rules", 5))
         reply = ask(self.model, self.budget, messages, self.log, f"rules {cls['name']}", max_tokens=max_tokens)
-        blocks = parse_blocks(reply, max_rules, self.runner.package)
+        blocks = self._filter_blocks(parse_blocks(reply, max_rules, self.runner.package), weak)
         if not blocks:
-            self.log.note(event="no_rules", cls=cls["name"])
+            self.log.note(event="no_rules", cls=cls["name"], weak=weak)
             return
         broken, error = self.check(cls, blocks)
         if broken and self._can_go():
@@ -282,7 +330,7 @@ class BlackBox:
                                  {"role": "user", "content": Template(self.config["repair_template"]).render(
                                      error=error)}]
             reply = ask(self.model, self.budget, follow, self.log, f"repair {cls['name']}", max_tokens=max_tokens)
-            blocks = parse_blocks(reply, max_rules, self.runner.package)
+            blocks = self._filter_blocks(parse_blocks(reply, max_rules, self.runner.package), weak)
             if blocks:
                 self.check(cls, blocks)
 

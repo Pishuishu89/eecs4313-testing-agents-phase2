@@ -78,15 +78,63 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
         f"    ref = sorted(ref + [value], key={sort_key})" if key_expr
         else "    bisect.insort(ref, value)"
     )
+    # Values chosen so a non-identity key still has duplicates and mixed membership probes.
+    sample = "[5, 1, 3, 3, 2, 8, 0, -1, -3, 4]" if key_expr else "[5, 1, 3, 3, 2, 8, 0]"
+    probes = "list(range(-5, 12))" if key_expr else "list(range(10))"
     tests = {
         f"test_protocol_{slug}_sequence": _test(f"test_protocol_{slug}_sequence", [
             f"obj = {ctor}", "ref = []",
-            "for value in [5, 1, 3, 3, 2, 8, 0]:",
+            f"for value in {sample}:",
             "    obj.add(value)", insert, "    assert list(obj) == ref",
             "obj.discard(3)", "ref.remove(3)", "assert list(obj) == ref",
             "obj.discard(99)", "assert list(obj) == ref",
         ]),
     }
+    if "__contains__" in methods:
+        tests[f"test_protocol_{slug}_contains"] = _test(f"test_protocol_{slug}_contains", [
+            f"obj = {ctor}", "ref = []",
+            f"for value in {sample}:",
+            "    obj.add(value)", insert,
+            f"assert all((value in obj) == (value in ref) for value in {probes})",
+            "assert all((value in obj) == (value in ref) for value in ref)",
+        ])
+    if "remove" in methods:
+        tests[f"test_protocol_{slug}_remove"] = _test(f"test_protocol_{slug}_remove", [
+            f"obj = {ctor}", "ref = []",
+            f"for value in {sample}:",
+            "    obj.add(value)", insert,
+            "obj.remove(3)", "ref.remove(3)", "assert list(obj) == ref",
+            "try:",
+            "    obj.remove(99)",
+            "    raised = False",
+            "except ValueError:",
+            "    raised = True",
+            "assert raised",
+            "assert list(obj) == ref",
+        ])
+    if "discard" in methods and key_expr is not None:
+        # Same-key collision: discarding one value must not remove its key-twin.
+        tests[f"test_protocol_{slug}_discard"] = _test(f"test_protocol_{slug}_discard", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [1, -1, 2, -2, 3, -3, 1]:",
+            "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
+            "obj.discard(1)", "ref.remove(1)", "assert list(obj) == ref",
+            "assert (-1 in obj) == (-1 in ref)",
+            "obj.discard(-2)", "ref.remove(-2)", "assert list(obj) == ref",
+            "obj.discard(99)", "assert list(obj) == ref",
+            f"assert all((value in obj) == (value in ref) for value in {probes})",
+        ])
+    if "index" in methods and key_expr is not None:
+        tests[f"test_protocol_{slug}_index_dup"] = _test(f"test_protocol_{slug}_index_dup", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [1, -1, 2, -2, 1, 3, -1]:",
+            "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
+            "assert list(obj) == ref",
+            "assert obj.index(1) == ref.index(1)",
+            "assert obj.index(-1) == ref.index(-1)",
+            "assert obj.index(1, 1) == ref.index(1, 1)",
+            "assert obj.index(-1, 1) == ref.index(-1, 1)",
+        ])
     if {"count", "bisect_left", "bisect_right"} <= methods and key_expr is None:
         tests[f"test_protocol_{slug}_queries"] = _test(f"test_protocol_{slug}_queries", [
             f"obj = {ctor}", "ref = []",
@@ -100,9 +148,9 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
     if {"count", "bisect_left", "bisect_right"} <= methods and key_expr is not None:
         tests[f"test_protocol_{slug}_queries"] = _test(f"test_protocol_{slug}_queries", [
             f"obj = {ctor}", "ref = []",
-            "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
+            "for value in [4, 1, 7, 1, 5, 1, 9, 2, -1, -4]:",
             "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
-            "for value in [0, 1, 3, 9, 10]:",
+            "for value in [0, 1, 3, 9, 10, -1, -4]:",
             "    assert obj.count(value) == ref.count(value)",
             f"    assert obj.bisect_left(value) == sum(1 for item in ref if ({key_expr})(item) < ({key_expr})(value))",
             f"    assert obj.bisect_right(value) == sum(1 for item in ref if ({key_expr})(item) <= ({key_expr})(value))",
@@ -118,6 +166,39 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
             "assert obj.index(7) == ref.index(7)",
             "assert obj.index(1, 1) == ref.index(1, 1)",
             "assert obj.index(1, 2) == ref.index(1, 2)",
+            "assert obj.index(1, -7, -1) == ref.index(1, -7, -1)",
+            "assert obj.index(5, -6, -1) == ref.index(5, -6, -1)",
+        ])
+    # Value-based irange matches list filtering only when order is by the values themselves.
+    if "irange" in methods and key_expr is None:
+        tests[f"test_protocol_{slug}_irange"] = _test(f"test_protocol_{slug}_irange", [
+            f"obj = {ctor}", "ref = []",
+            f"for value in {sample}:",
+            "    obj.add(value)", insert,
+            "assert list(obj.irange(2, 5)) == [item for item in ref if 2 <= item <= 5]",
+            "assert list(obj.irange(2, 5, inclusive=(False, False))) == "
+            "[item for item in ref if 2 < item < 5]",
+            "assert list(obj.irange()) == list(ref)",
+        ])
+    if "irange_key" in methods and key_expr is not None:
+        tests[f"test_protocol_{slug}_irange_key"] = _test(f"test_protocol_{slug}_irange_key", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [11, 12, 13, 14, 15, 10, 16, -12, -14]:",
+            "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
+            f"key = {key_expr}",
+            "lo, hi = key(14), key(12)",
+            "minimum, maximum = (lo, hi) if lo <= hi else (hi, lo)",
+            "got = list(obj.irange_key(minimum, maximum))",
+            "expected = [item for item in ref if minimum <= key(item) <= maximum]",
+            "assert got == expected",
+            "got = list(obj.irange_key(minimum, maximum, inclusive=(False, False)))",
+            "expected = [item for item in ref if minimum < key(item) < maximum]",
+            "assert got == expected",
+            # Exclusive upper bound past every key: still agree with the filtered reference.
+            "past = max(key(item) for item in ref) + 5",
+            "got = list(obj.irange_key(minimum, past, inclusive=(True, False)))",
+            "expected = [item for item in ref if minimum <= key(item) < past]",
+            "assert got == expected",
         ])
     if "__delitem__" in methods and key_expr is None:
         tests[f"test_protocol_{slug}_delete"] = _test(f"test_protocol_{slug}_delete", [
@@ -130,17 +211,29 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
     return tests
 
 
-def _set_tests(info: dict, ctor: str) -> dict[str, str]:
+def _set_tests(info: dict, ctor: str, methods: set[str]) -> dict[str, str]:
     slug = re.sub(r"\W+", "_", info["name"]).lower()
-    name = f"test_protocol_{slug}_set"
-    return {name: _test(name, [
-        f"obj = {ctor}", "ref = set()",
-        "for value in [5, 1, 3, 3, 2, 8, 0]:",
-        "    obj.add(value)", "    ref.add(value)", "    assert set(obj) == ref",
-        "for value in [3, 99, 0]:",
-        "    obj.discard(value)", "    ref.discard(value)", "    assert set(obj) == ref",
-        "assert all((value in obj) == (value in ref) for value in range(10))",
-    ])}
+    tests = {
+        f"test_protocol_{slug}_set": _test(f"test_protocol_{slug}_set", [
+            f"obj = {ctor}", "ref = set()",
+            "for value in [5, 1, 3, 3, 2, 8, 0]:",
+            "    obj.add(value)", "    ref.add(value)", "    assert set(obj) == ref",
+            "for value in [3, 99, 0]:",
+            "    obj.discard(value)", "    ref.discard(value)", "    assert set(obj) == ref",
+            "assert all((value in obj) == (value in ref) for value in range(10))",
+        ]),
+    }
+    if "count" in methods:
+        tests[f"test_protocol_{slug}_count"] = _test(f"test_protocol_{slug}_count", [
+            f"obj = {ctor}",
+            "for value in [5, 1, 3, 2, 8, 0, 1]:",
+            "    obj.add(value)",
+            "assert obj.count(1) == 1",
+            "assert obj.count(3) == 1",
+            "assert obj.count(99) == 0",
+            "assert all(obj.count(value) == (1 if value in obj else 0) for value in range(10))",
+        ])
+    return tests
 
 
 def _mapping_tests(info: dict, ctor: str, cache: bool) -> dict[str, str]:
@@ -232,6 +325,28 @@ def _timed_tests(info: dict, ctor: str, params: set[str], methods: set[str]) -> 
         "clock.value = 4", "assert 1 in obj",
         "clock.value = 5", "assert 1 not in obj",
     ])}
+    # getitem / delitem must agree with membership on the same clock (no separate policy guess).
+    tests[f"test_protocol_{slug}_expiry_getitem"] = _test(f"test_protocol_{slug}_expiry_getitem", [
+        "clock = _Clock()", f"obj = {ctor}", "obj[1] = 10",
+        "clock.value = 4", "assert obj[1] == 10",
+        "clock.value = 5",
+        "try:",
+        "    obj[1]",
+        "    raised = False",
+        "except KeyError:",
+        "    raised = True",
+        "assert raised",
+    ])
+    tests[f"test_protocol_{slug}_expiry_delitem"] = _test(f"test_protocol_{slug}_expiry_delitem", [
+        "clock = _Clock()", f"obj = {ctor}", "obj[1] = 10",
+        "clock.value = 5",
+        "try:",
+        "    del obj[1]",
+        "    raised = False",
+        "except KeyError:",
+        "    raised = True",
+        "assert raised",
+    ])
     name = f"test_protocol_{slug}_expire_argument"
     tests[name] = _test(name, [
         "clock = _Clock()", f"obj = {ctor}", "obj[1] = 10",
@@ -271,7 +386,7 @@ def _decorator_tests(package: str, info: dict) -> dict[str, str]:
             "    return value",
             "if hasattr(_probe, 'cache_parameters'):",
             f"    assert _probe.cache_parameters().get('maxsize') == {default}",
-            "elif hasattr(_probe, 'cache') and hasattr(_probe.cache, 'maxsize'):",
+            "if hasattr(_probe, 'cache') and hasattr(_probe.cache, 'maxsize'):",
             f"    assert _probe.cache.maxsize == {default}",
         ])
         tests[f"test_protocol_{slug}_memoize"] = _test(f"test_protocol_{slug}_memoize", [
@@ -313,6 +428,18 @@ def _decorator_tests(package: str, info: dict) -> dict[str, str]:
                 "holder.probe.cache_clear(holder)",
                 "assert store == {}",
             ])
+            # cache(self) may be None: clear must no-op without error.
+            tests[f"test_protocol_{slug}_method_clear_none"] = _test(
+                f"test_protocol_{slug}_method_clear_none", [
+                    "class _Holder:",
+                    f"    @{target}(lambda self: None)",
+                    "    def probe(self, value):",
+                    "        return value",
+                    "holder = _Holder()",
+                    "assert holder.probe(2) == 2",
+                    "holder.probe.cache_clear(holder)",
+                    "assert holder.probe(2) == 2",
+                ])
         else:
             tests[f"test_protocol_{slug}_info"] = _test(f"test_protocol_{slug}_info", [
                 "store = {}",
@@ -330,6 +457,38 @@ def _decorator_tests(package: str, info: dict) -> dict[str, str]:
                 "assert _probe.cache_info().misses == 0",
                 "assert store == {}",
             ])
+            # cache=None: every call is a miss; hits stay 0.
+            tests[f"test_protocol_{slug}_info_uncached"] = _test(
+                f"test_protocol_{slug}_info_uncached", [
+                    f"@{target}(None, info=True)",
+                    "def _probe(value):",
+                    "    return value * 2",
+                    "assert _probe.cache_info().hits == 0",
+                    "assert _probe.cache_info().misses == 0",
+                    "assert _probe(1) == 2",
+                    "assert _probe(1) == 2",
+                    "assert _probe.cache_info().hits == 0",
+                    "assert _probe.cache_info().misses == 2",
+                    "_probe.cache_clear()",
+                    "assert _probe.cache_info().hits == 0",
+                    "assert _probe.cache_info().misses == 0",
+                ])
+            # Distinct keys accumulate misses one-by-one.
+            tests[f"test_protocol_{slug}_info_distinct"] = _test(
+                f"test_protocol_{slug}_info_distinct", [
+                    "store = {}",
+                    f"@{target}(store, info=True)",
+                    "def _probe(value):",
+                    "    return value",
+                    "assert _probe(1) == 1",
+                    "assert _probe(2) == 2",
+                    "assert _probe(3) == 3",
+                    "assert _probe.cache_info().misses == 3",
+                    "assert _probe.cache_info().hits == 0",
+                    "assert _probe(2) == 2",
+                    "assert _probe.cache_info().hits == 1",
+                    "assert _probe.cache_info().misses == 3",
+                ])
     return tests
 
 
@@ -356,12 +515,13 @@ def _all_tests(workspace: Path, package: str) -> tuple[dict[str, str], list[str]
         if sequence:
             tests.update(_sequence_tests(info, ctor, methods))
             if "key" in params:
-                keyed = _constructor(workspace, info, key="(lambda value: -value)")
+                # abs creates same-key collisions (1 and -1), which membership/remove must walk.
+                keyed = _constructor(workspace, info, key="(lambda value: abs(value))")
                 if keyed:
                     tests.update(_sequence_tests(info, keyed[0], methods, tag="_keyed",
-                                                 key_expr="(lambda value: -value)"))
+                                                 key_expr="(lambda value: abs(value))"))
         elif setlike:
-            tests.update(_set_tests(info, ctor))
+            tests.update(_set_tests(info, ctor, methods))
         elif mapping:
             tests.update(_mapping_tests(info, ctor, cache))
             tests.update(_sorted_mapping_tests(info, ctor, methods, description))
@@ -405,7 +565,7 @@ def _file(package: str, functions: list[str], comments: dict[str, str] | None = 
 
 
 def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
-                  log_dir: Path | None = None, time_budget: float = 420.0) -> dict:
+                  log_dir: Path | None = None, time_budget: float = 480.0) -> dict:
     started = time.time()
     log = Log(log_dir, "protocols")
     functions, imports = _all_tests(workspace, runner.package)
@@ -422,10 +582,14 @@ def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
         return summary
     extra = {draft: content}
     current = wb.run_new_tests(runner, [target], None, trace=True, extra=extra, include_workspace_tests=False)
-    # Prefer decorator / index failures first: they usually pin one unique line and are cheap to explain.
+    # Prefer decorator / keyed / index failures first: they usually pin one unique line.
     def _priority(name: str) -> tuple[int, str]:
-        for rank, needle in enumerate(("bare_maxsize", "cached_info", "method_clear", "_index",
-                                       "memoize", "_keyed", "expire", "lfu", "lru", "fifo")):
+        for rank, needle in enumerate(("bare_maxsize", "info_uncached", "info_distinct", "_info",
+                                       "method_clear", "_keyed_discard", "_keyed_contains",
+                                       "_keyed_remove", "_keyed_index_dup", "_keyed_irange_key",
+                                       "_keyed_index", "expiry_getitem", "expiry_delitem",
+                                       "_contains", "_remove", "_irange", "_index", "memoize",
+                                       "_keyed", "expire", "lfu", "lru", "fifo")):
             if needle in name:
                 return (rank, name)
         return (50, name)
