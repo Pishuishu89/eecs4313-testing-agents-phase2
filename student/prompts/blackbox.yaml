@@ -66,11 +66,12 @@ rules_template: |
     `all(k in obj for k in list(obj))`, `obj.count(a) == list(obj).count(a)`. Bad: `a in obj`
     alone (a may never have been added), `len(obj) == 4`, `list(obj) == [1, 2]`.
   - If weakly tested methods are listed above, at least two OP lines MUST call those methods
-    by name (for example `obj.index(a)`, `obj.discard(a)`, `obj.irange(a, b)`, `obj.expire()`,
-    `obj.popitem()`). Do not submit a block that only does `obj[a] = b` / `del obj[a]` /
-    `len(obj)` when weak methods are listed.
-  - Prefer non-trivial invariants about those methods (index/count/bisect/irange/expire/popitem)
-    over only `len(obj) <= maxsize`.
+    by name (for example `obj.index(a)`, `obj.discard(a)`, `obj.remove(a)`, `obj.irange(a, b)`,
+    `obj.expire()`, `obj.popitem()`). Do not submit a block that only does `obj[a] = b` /
+    `del obj[a]` / `len(obj)` when weak methods are listed.
+  - Prefer non-trivial invariants about those methods (index/count/bisect/irange/discard/remove/
+    expire/popitem) over only `len(obj) <= maxsize`. When `index` or `discard`/`remove` are weak,
+    include OPS that use duplicates and both positive and negative integers.
   - If the constructor takes `key=`, use a tiny key in SETUP such as
     `obj = Name(key=lambda value: abs(value))` so same-key collisions are exercised.
   - Use only what the documentation, the docstrings and the usual Python conventions promise.

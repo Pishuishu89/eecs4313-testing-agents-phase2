@@ -254,7 +254,13 @@ class BlackBox:
             if method.startswith("_") and method not in INTERESTING_DUNDERS:
                 continue
             counts[method] = counts.get(method, 0) + 1
-        return [name for name, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]]
+        # Prefer under-tested structural methods that protocols may not have finished explaining.
+        boost = {"discard", "remove", "index", "irange", "irange_key", "count", "bisect_left",
+                 "bisect_right", "popitem", "peekitem", "expire"}
+        return [name for name, _ in sorted(
+            counts.items(),
+            key=lambda item: (-(item[1] + (3 if item[0] in boost else 0)), item[0]),
+        )[:limit]]
 
     def _target_classes(self) -> list[dict]:
         """Prefer classes that still have unclaimed weak methods; fall back to all public classes."""

@@ -113,16 +113,35 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
             "assert list(obj) == ref",
         ])
     if "discard" in methods and key_expr is not None:
-        # Same-key collision: discarding one value must not remove its key-twin.
+        # Insert the key-twin first so lookup must walk (idx += 1) past it.
         tests[f"test_protocol_{slug}_discard"] = _test(f"test_protocol_{slug}_discard", [
-            f"obj = {ctor}", "ref = []",
-            "for value in [1, -1, 2, -2, 3, -3, 1]:",
-            "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
-            "obj.discard(1)", "ref.remove(1)", "assert list(obj) == ref",
-            "assert (-1 in obj) == (-1 in ref)",
-            "obj.discard(-2)", "ref.remove(-2)", "assert list(obj) == ref",
-            "obj.discard(99)", "assert list(obj) == ref",
-            f"assert all((value in obj) == (value in ref) for value in {probes})",
+            f"obj = {ctor}",
+            "obj.add(-1)", "obj.add(1)",
+            "obj.discard(1)",
+            "assert list(obj) == [-1]",
+            "assert -1 in obj",
+            "assert 1 not in obj",
+        ])
+        tests[f"test_protocol_{slug}_discard_twin"] = _test(f"test_protocol_{slug}_discard_twin", [
+            f"obj = {ctor}",
+            "obj.add(2)", "obj.add(-2)",
+            "obj.discard(-2)",
+            "assert list(obj) == [2]",
+            "assert 2 in obj",
+        ])
+    if "remove" in methods and key_expr is not None:
+        tests[f"test_protocol_{slug}_remove_twin"] = _test(f"test_protocol_{slug}_remove_twin", [
+            f"obj = {ctor}",
+            "obj.add(-1)", "obj.add(1)",
+            "obj.remove(1)",
+            "assert list(obj) == [-1]",
+            "assert -1 in obj",
+            "try:",
+            "    obj.remove(1)",
+            "    raised = False",
+            "except ValueError:",
+            "    raised = True",
+            "assert raised",
         ])
     if "index" in methods and key_expr is not None:
         tests[f"test_protocol_{slug}_index_dup"] = _test(f"test_protocol_{slug}_index_dup", [
@@ -168,6 +187,23 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
             "assert obj.index(1, 2) == ref.index(1, 2)",
             "assert obj.index(1, -7, -1) == ref.index(1, -7, -1)",
             "assert obj.index(5, -6, -1) == ref.index(5, -6, -1)",
+        ])
+        # Split negative-bound checks so one mutant can explain each failure.
+        tests[f"test_protocol_{slug}_index_neg_start"] = _test(f"test_protocol_{slug}_index_neg_start", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
+            "    obj.add(value)", refill,
+            "assert obj.index(1, -6) == ref.index(1, -6)",
+            "assert obj.index(7, -3) == ref.index(7, -3)",
+            "assert obj.index(5, -4) == ref.index(5, -4)",
+        ])
+        tests[f"test_protocol_{slug}_index_neg_stop"] = _test(f"test_protocol_{slug}_index_neg_stop", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
+            "    obj.add(value)", refill,
+            "assert obj.index(1, 0, -1) == ref.index(1, 0, -1)",
+            "assert obj.index(4, 0, -2) == ref.index(4, 0, -2)",
+            "assert obj.index(2, 1, -1) == ref.index(2, 1, -1)",
         ])
     # Value-based irange matches list filtering only when order is by the values themselves.
     if "irange" in methods and key_expr is None:
@@ -565,7 +601,7 @@ def _file(package: str, functions: list[str], comments: dict[str, str] | None = 
 
 
 def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
-                  log_dir: Path | None = None, time_budget: float = 480.0) -> dict:
+                  log_dir: Path | None = None, time_budget: float = 600.0) -> dict:
     started = time.time()
     log = Log(log_dir, "protocols")
     functions, imports = _all_tests(workspace, runner.package)
@@ -582,11 +618,13 @@ def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
         return summary
     extra = {draft: content}
     current = wb.run_new_tests(runner, [target], None, trace=True, extra=extra, include_workspace_tests=False)
-    # Prefer decorator / keyed / index failures first: they usually pin one unique line.
+    # Prefer small keyed discard/remove/index failures first so one mutant can explain each.
     def _priority(name: str) -> tuple[int, str]:
         for rank, needle in enumerate(("bare_maxsize", "info_uncached", "info_distinct", "_info",
-                                       "method_clear", "_keyed_discard", "_keyed_contains",
-                                       "_keyed_remove", "_keyed_index_dup", "_keyed_irange_key",
+                                       "method_clear",
+                                       "_keyed_discard_twin", "_keyed_discard", "_keyed_remove_twin",
+                                       "_keyed_remove", "index_neg_start", "index_neg_stop",
+                                       "_keyed_index_dup", "_keyed_contains", "_keyed_irange_key",
                                        "_keyed_index", "expiry_getitem", "expiry_delitem",
                                        "_contains", "_remove", "_irange", "_index", "memoize",
                                        "_keyed", "expire", "lfu", "lru", "fifo")):
