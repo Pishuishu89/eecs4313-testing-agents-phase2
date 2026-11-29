@@ -2,8 +2,8 @@
 
 This phase does not know project names. It recognizes capabilities from public class methods and
 constructor parameters, then compares sequence, set, mapping, cache and timed-container behavior
-with list/dict/set/bisect or a controlled clock. Only a failing test explained by one small change
-that preserves the existing suite is written.
+with list/dict/set/bisect or a controlled clock. Public memoizing decorators are checked the same
+way. Only a failing test explained by one small change that preserves the existing suite is written.
 """
 
 from __future__ import annotations
@@ -15,15 +15,16 @@ import time
 from pathlib import Path
 
 import wb_core as wb
-from blackbox import public_classes
 from llm import Log
+from surface import public_classes, public_functions
 
 
 def _method_names(info: dict) -> set[str]:
     return {method.split("(", 1)[0] for method in info["methods"]}
 
 
-def _constructor(workspace: Path, info: dict, *, size: int = 20, timed: bool = False) -> tuple[str, set[str]] | None:
+def _constructor(workspace: Path, info: dict, *, size: int = 20, timed: bool = False,
+                 key: str | None = None) -> tuple[str, set[str]] | None:
     """A conservative constructor assembled from familiar public parameter names."""
     try:
         tree = ast.parse((workspace / info["file"]).read_text())
@@ -54,7 +55,9 @@ def _constructor(workspace: Path, info: dict, *, size: int = 20, timed: bool = F
         args.append("ttu=lambda key, value, now: now + 5")
     if timed and "timer" in params:
         args.append("timer=clock")
-    if "key" in required:
+    if key is not None and "key" in params:
+        args.append(f"key={key}")
+    elif "key" in required:
         args.append("key=lambda value: value")
     if "iterable" in required:
         args.append("iterable=[]")
@@ -67,18 +70,24 @@ def _test(name: str, lines: list[str]) -> str:
     return f"def {name}():\n" + textwrap.indent("\n".join(lines), "    ") + "\n"
 
 
-def _sequence_tests(info: dict, ctor: str, methods: set[str]) -> dict[str, str]:
-    slug = re.sub(r"\W+", "_", info["name"]).lower()
+def _sequence_tests(info: dict, ctor: str, methods: set[str], *, tag: str = "",
+                    key_expr: str | None = None) -> dict[str, str]:
+    slug = re.sub(r"\W+", "_", info["name"]).lower() + tag
+    sort_key = key_expr or "None"
+    insert = (
+        f"    ref = sorted(ref + [value], key={sort_key})" if key_expr
+        else "    bisect.insort(ref, value)"
+    )
     tests = {
         f"test_protocol_{slug}_sequence": _test(f"test_protocol_{slug}_sequence", [
             f"obj = {ctor}", "ref = []",
             "for value in [5, 1, 3, 3, 2, 8, 0]:",
-            "    obj.add(value)", "    bisect.insort(ref, value)", "    assert list(obj) == ref",
+            "    obj.add(value)", insert, "    assert list(obj) == ref",
             "obj.discard(3)", "ref.remove(3)", "assert list(obj) == ref",
             "obj.discard(99)", "assert list(obj) == ref",
         ]),
     }
-    if {"count", "bisect_left", "bisect_right"} <= methods:
+    if {"count", "bisect_left", "bisect_right"} <= methods and key_expr is None:
         tests[f"test_protocol_{slug}_queries"] = _test(f"test_protocol_{slug}_queries", [
             f"obj = {ctor}", "ref = []",
             "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
@@ -88,7 +97,29 @@ def _sequence_tests(info: dict, ctor: str, methods: set[str]) -> dict[str, str]:
             "    assert obj.bisect_left(value) == bisect.bisect_left(ref, value)",
             "    assert obj.bisect_right(value) == bisect.bisect_right(ref, value)",
         ])
-    if "__delitem__" in methods:
+    if {"count", "bisect_left", "bisect_right"} <= methods and key_expr is not None:
+        tests[f"test_protocol_{slug}_queries"] = _test(f"test_protocol_{slug}_queries", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
+            "    obj.add(value)", f"    ref = sorted(ref + [value], key={sort_key})",
+            "for value in [0, 1, 3, 9, 10]:",
+            "    assert obj.count(value) == ref.count(value)",
+            f"    assert obj.bisect_left(value) == sum(1 for item in ref if ({key_expr})(item) < ({key_expr})(value))",
+            f"    assert obj.bisect_right(value) == sum(1 for item in ref if ({key_expr})(item) <= ({key_expr})(value))",
+        ])
+    if "index" in methods:
+        refill = insert
+        tests[f"test_protocol_{slug}_index"] = _test(f"test_protocol_{slug}_index", [
+            f"obj = {ctor}", "ref = []",
+            "for value in [4, 1, 7, 1, 5, 1, 9, 2]:",
+            "    obj.add(value)", refill,
+            "assert list(obj) == ref",
+            "assert obj.index(1) == ref.index(1)",
+            "assert obj.index(7) == ref.index(7)",
+            "assert obj.index(1, 1) == ref.index(1, 1)",
+            "assert obj.index(1, 2) == ref.index(1, 2)",
+        ])
+    if "__delitem__" in methods and key_expr is None:
         tests[f"test_protocol_{slug}_delete"] = _test(f"test_protocol_{slug}_delete", [
             f"obj = {ctor}", "ref = []",
             "for value in [8, 1, 6, 2, 7, 3, 5, 4]:",
@@ -126,6 +157,29 @@ def _mapping_tests(info: dict, ctor: str, cache: bool) -> dict[str, str]:
     if cache:
         lines += ["if hasattr(obj, 'currsize'):", "    assert obj.currsize == len(obj)"]
     return {name: _test(name, lines)}
+
+
+def _sorted_mapping_tests(info: dict, ctor: str, methods: set[str], description: str) -> dict[str, str]:
+    """Default popitem/peekitem against key order when the class documents sorted/ordered keys."""
+    if not ({"popitem", "peekitem"} <= methods):
+        return {}
+    if "sorted" not in description and "ordered" not in description:
+        return {}
+    slug = re.sub(r"\W+", "_", info["name"]).lower()
+    name = f"test_protocol_{slug}_sorted_ends"
+    return {name: _test(name, [
+        f"obj = {ctor}",
+        "for key, value in [('c', 3), ('a', 1), ('b', 2)]:",
+        "    obj[key] = value",
+        "assert list(obj) == ['a', 'b', 'c']",
+        "assert obj.peekitem(0) == ('a', 1)",
+        "assert obj.peekitem(-1) == ('c', 3)",
+        "assert obj.peekitem() == ('c', 3)",
+        "assert obj.popitem() == ('c', 3)",
+        "assert list(obj) == ['a', 'b']",
+        "assert obj.popitem(0) == ('a', 1)",
+        "assert list(obj) == ['b']",
+    ])}
 
 
 def _cache_tests(info: dict, ctor3: str, methods: set[str], description: str) -> dict[str, str]:
@@ -187,8 +241,102 @@ def _timed_tests(info: dict, ctor: str, params: set[str], methods: set[str]) -> 
     return tests
 
 
-def _all_tests(workspace: Path, package: str) -> dict[str, str]:
+def _callable_ref(package: str, info: dict) -> str:
+    """Importable reference for a public function (top-level name or package.sub.module.fn)."""
+    rel = info["file"].replace("\\", "/")
+    stem = rel[:-3] if rel.endswith(".py") else rel
+    if stem.endswith("/__init__"):
+        return info["name"]
+    return f"{stem.replace('/', '.')}.{info['name']}"
+
+
+def _decorator_tests(package: str, info: dict) -> dict[str, str]:
+    """Memoizing decorator factories: bare @f, sized @f(maxsize=...), and cache=/info= factories."""
+    target = _callable_ref(package, info)
+    slug = re.sub(r"\W+", "_", info["name"]).lower()
+    doc = info["doc"].lower()
+    params = info["params"]
+    by_name = {p["name"]: p for p in params}
+    looks_memo = "memoiz" in doc or ("decorator" in doc and "cache" in doc) or "maxsize" in by_name
+    if not looks_memo:
+        return {}
     tests: dict[str, str] = {}
+    maxsize = by_name.get("maxsize")
+    # functools-style: @decorator uses the callable(maxsize) branch and the documented default size.
+    if maxsize and isinstance(maxsize.get("default"), int) and params and params[0]["name"] == "maxsize":
+        default = maxsize["default"]
+        tests[f"test_protocol_{slug}_bare_maxsize"] = _test(f"test_protocol_{slug}_bare_maxsize", [
+            f"@{target}",
+            "def _probe(value):",
+            "    return value",
+            "if hasattr(_probe, 'cache_parameters'):",
+            f"    assert _probe.cache_parameters().get('maxsize') == {default}",
+            "elif hasattr(_probe, 'cache') and hasattr(_probe.cache, 'maxsize'):",
+            f"    assert _probe.cache.maxsize == {default}",
+        ])
+        tests[f"test_protocol_{slug}_memoize"] = _test(f"test_protocol_{slug}_memoize", [
+            "calls = []",
+            f"@{target}",
+            "def _probe(value):",
+            "    calls.append(value)",
+            "    return value * 2",
+            "assert _probe(3) == 6",
+            "assert _probe(3) == 6",
+            "assert calls == [3]",
+        ])
+        tests[f"test_protocol_{slug}_capacity"] = _test(f"test_protocol_{slug}_capacity", [
+            f"@{target}(maxsize=3)",
+            "def _probe(value):",
+            "    return value",
+            "for value in range(10):",
+            "    assert _probe(value) == value",
+            "if hasattr(_probe, 'cache'):",
+            "    assert len(_probe.cache) <= 3",
+            "if hasattr(_probe, 'cache_parameters'):",
+            "    assert _probe.cache_parameters().get('maxsize') == 3",
+        ])
+    # cache= factory with optional info=True (hits/misses / clear).
+    required = [p["name"] for p in params if p["required"]]
+    if required and required[0] == "cache":
+        if "method" in doc:
+            tests[f"test_protocol_{slug}_method_clear"] = _test(f"test_protocol_{slug}_method_clear", [
+                "store = {}",
+                "class _Holder:",
+                "    def __init__(self):",
+                "        self.store = store",
+                f"    @{target}(lambda self: self.store)",
+                "    def probe(self, value):",
+                "        return value * 3",
+                "holder = _Holder()",
+                "assert holder.probe(4) == 12",
+                "assert store",
+                "holder.probe.cache_clear(holder)",
+                "assert store == {}",
+            ])
+        else:
+            tests[f"test_protocol_{slug}_info"] = _test(f"test_protocol_{slug}_info", [
+                "store = {}",
+                f"@{target}(store, info=True)",
+                "def _probe(value):",
+                "    return value * 2",
+                "assert _probe.cache_info().hits == 0",
+                "assert _probe.cache_info().misses == 0",
+                "assert _probe(5) == 10",
+                "assert _probe(5) == 10",
+                "assert _probe.cache_info().hits == 1",
+                "assert _probe.cache_info().misses == 1",
+                "_probe.cache_clear()",
+                "assert _probe.cache_info().hits == 0",
+                "assert _probe.cache_info().misses == 0",
+                "assert store == {}",
+            ])
+    return tests
+
+
+def _all_tests(workspace: Path, package: str) -> tuple[dict[str, str], list[str]]:
+    """Return (test name -> source, submodule imports needed by decorator tests)."""
+    tests: dict[str, str] = {}
+    imports: set[str] = set()
     for info in public_classes(workspace, package):
         methods = _method_names(info)
         normal = _constructor(workspace, info)
@@ -201,13 +349,22 @@ def _all_tests(workspace: Path, package: str) -> dict[str, str]:
             {"isdisjoint", "union", "__and__"} & methods)
         sequence = {"add", "discard", "__iter__", "__getitem__", "count", "bisect_left"} <= methods \
             and not setlike
-        mapping = {"__setitem__", "__getitem__", "__iter__"} <= methods and not sequence and not setlike
+        # __getitem__ is often inherited from dict/base classes and may not appear in the AST.
+        mapping = {"__setitem__", "__iter__"} <= methods and (
+            "__getitem__" in methods or "__delitem__" in methods or "pop" in methods
+        ) and not sequence and not setlike
         if sequence:
             tests.update(_sequence_tests(info, ctor, methods))
+            if "key" in params:
+                keyed = _constructor(workspace, info, key="(lambda value: -value)")
+                if keyed:
+                    tests.update(_sequence_tests(info, keyed[0], methods, tag="_keyed",
+                                                 key_expr="(lambda value: -value)"))
         elif setlike:
             tests.update(_set_tests(info, ctor))
         elif mapping:
             tests.update(_mapping_tests(info, ctor, cache))
+            tests.update(_sorted_mapping_tests(info, ctor, methods, description))
         if cache:
             small = _constructor(workspace, info, size=3)
             if small:
@@ -215,19 +372,30 @@ def _all_tests(workspace: Path, package: str) -> dict[str, str]:
         timed = _constructor(workspace, info, size=10, timed=True)
         if timed:
             tests.update(_timed_tests(info, timed[0], timed[1], methods))
-    return tests
+    for info in public_functions(workspace, package):
+        deco = _decorator_tests(package, info)
+        if not deco:
+            continue
+        tests.update(deco)
+        ref = _callable_ref(package, info)
+        if "." in ref:
+            imports.add(ref.rsplit(".", 1)[0])
+    return tests, sorted(imports)
 
 
-def _file(package: str, functions: list[str], comments: dict[str, str] | None = None) -> str:
+def _file(package: str, functions: list[str], comments: dict[str, str] | None = None,
+          imports: list[str] | None = None) -> str:
     parts = [
         "# Deterministic public-protocol tests against Python's built-in containers.",
-        "import bisect", "import pytest", f"from {package} import *",
-        """class _Clock:
+        "import bisect", "import pytest", f"import {package}", f"from {package} import *",
+    ]
+    for module in imports or ():
+        parts.append(f"import {module}")
+    parts.append("""class _Clock:
     def __init__(self):
         self.value = 0
     def __call__(self):
-        return self.value""",
-    ]
+        return self.value""")
     for function in functions:
         name = re.search(r"def (\w+)\(", function).group(1)
         if comments and name in comments:
@@ -237,34 +405,46 @@ def _file(package: str, functions: list[str], comments: dict[str, str] | None = 
 
 
 def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
-                  log_dir: Path | None = None, time_budget: float = 240.0) -> dict:
+                  log_dir: Path | None = None, time_budget: float = 420.0) -> dict:
     started = time.time()
     log = Log(log_dir, "protocols")
-    functions = _all_tests(workspace, runner.package)
+    functions, imports = _all_tests(workspace, runner.package)
     if not functions:
         summary = {"generated": 0, "accepted": 0, "fixed_spots": []}
         log.save(summary)
         return summary
     draft = "test_protocol_draft.py"
     target = f"{wb.NEW_TESTS}/{draft}"
-    content = _file(runner.package, list(functions.values()))
+    content = _file(runner.package, list(functions.values()), imports=imports)
     if wb.source_problems(content):
         summary = {"generated": len(functions), "accepted": 0, "problems": wb.source_problems(content)}
         log.save(summary)
         return summary
     extra = {draft: content}
     current = wb.run_new_tests(runner, [target], None, trace=True, extra=extra, include_workspace_tests=False)
+    # Prefer decorator / index failures first: they usually pin one unique line and are cheap to explain.
+    def _priority(name: str) -> tuple[int, str]:
+        for rank, needle in enumerate(("bare_maxsize", "cached_info", "method_clear", "_index",
+                                       "memoize", "_keyed", "expire", "lfu", "lru", "fifo")):
+            if needle in name:
+                return (rank, name)
+        return (50, name)
+
+    failing = []
+    for name in functions:
+        nodeid = f"{target}::{name}"
+        result = current.get("results", {}).get(nodeid, {})
+        if result.get("outcome") in ("failed", "error") and not wb.is_test_error(result):
+            failing.append(name)
+    failing.sort(key=_priority)
     accepted, comments, fixed, claimed = [], {}, [], set()
     deadline = started + time_budget
-    for name in functions:
+    for name in failing:
         if time.time() > deadline:
             break
         nodeid = f"{target}::{name}"
-        result = current.get("results", {}).get(nodeid, {})
-        if result.get("outcome") not in ("failed", "error") or wb.is_test_error(result):
-            continue
         fix = wb.explain_failure(runner, survey, nodeid, current.get("lines", {}).get(nodeid, []),
-                                 max_runs=35, deadline=deadline, extra=extra)
+                                 max_runs=50, deadline=deadline, extra=extra)
         if fix is None or (fix.file, fix.line) in claimed:
             continue
         stable = wb.run_new_tests(runner, [target], None, only=[nodeid], extra=extra,
@@ -279,7 +459,9 @@ def run_protocols(runner: wb.Runner, survey: wb.Survey, workspace: Path, *,
     if accepted:
         path = workspace / wb.NEW_TESTS / "test_01_protocols.py"
         path.parent.mkdir(exist_ok=True)
-        path.write_text(_file(runner.package, [functions[name] for name in accepted], comments))
+        # Keep only submodule imports still referenced by accepted tests.
+        used = sorted({mod for mod in imports if any(mod + "." in functions[name] for name in accepted)})
+        path.write_text(_file(runner.package, [functions[name] for name in accepted], comments, used))
     summary = {"generated": len(functions), "failing": sum(
         current.get("results", {}).get(f"{target}::{name}", {}).get("outcome") in ("failed", "error")
         for name in functions), "accepted": len(accepted), "tests": accepted,

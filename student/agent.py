@@ -7,8 +7,8 @@ model answers short, separate questions. See DESIGN.md for the whole picture.
    the variants the existing tests miss are the weak spots. Runs in the background.
 2. Documented examples (doc_examples.py): `>>>` examples from the docs and docstrings become tests;
    kept if the code disagrees with them. No tokens.
-3. Protocols (protocols.py): public sequence/set/mapping/cache/time behavior is compared with
-   Python containers, bisect, and controlled clocks. No tokens.
+3. Protocols (protocols.py): public sequence/set/mapping/cache/time behavior and memoizing
+   decorators are compared with Python containers, bisect, and controlled clocks. No tokens.
 4-8. Optional scenarios (scenarios.py, enabled with WB_ENABLE=1): for each weak spot the model
    writes a try-it script and picks the documented output blind. Disabled by default because
    repeated measurements showed that its guesses create more false alarms than unique bugs.
@@ -28,7 +28,7 @@ from pathlib import Path
 
 from minisweagent.exceptions import LimitsExceeded
 
-SHARES = {"scenarios": 0.30, "blackbox": 0.60}   # protocol tests use no tokens
+SHARES = {"scenarios": 0.30, "blackbox": 0.60}   # protocol/doc tests use no tokens
 
 
 def _enabled(name: str) -> bool:
@@ -103,8 +103,13 @@ def solve(task, model, env) -> None:
             try:
                 import blackbox
                 spent = model.total_tokens + unbilled_tokens()
-                budget = Budget(model, int(task.token_limit * (SHARES["scenarios"] + SHARES["blackbox"])) - spent)
-                record("blackbox", blackbox.run_blackbox(task, model, runner, survey, budget, log_dir=log_dir))
+                # Scenarios are usually off: give nearly the whole budget to black-box exploration.
+                share = SHARES["scenarios"] + SHARES["blackbox"]
+                if os.environ.get("WB_ENABLE", "") != "1":
+                    share = 0.95
+                budget = Budget(model, int(task.token_limit * share) - spent)
+                record("blackbox", blackbox.run_blackbox(task, model, runner, survey, budget,
+                                                         log_dir=log_dir, claimed=claimed))
             except LimitsExceeded:
                 return
             except Exception:

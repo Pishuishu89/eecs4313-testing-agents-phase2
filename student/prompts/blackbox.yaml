@@ -29,6 +29,12 @@ rules_template: |
   {% for method in cls.methods -%}
   - `{{method}}`
   {% endfor %}
+  {% if weak_methods %}## Methods still weakly tested (prefer OPS that exercise these)
+  {% for method in weak_methods -%}
+  - `{{method}}`
+  {% endfor %}
+
+  {% endif -%}
   {% if docs %}## Documentation excerpts
   {{docs}}
 
@@ -51,13 +57,18 @@ rules_template: |
   Each OP is run many times in a random order, each time with new random values of a, b and c
   (integers from 0 to 7). After every step, every RULE is checked. The only names you can use
   are a, b, c, the names created in SETUP, and the project's public names. Names like d, x or
-  key are not defined anywhere.
+  key are not defined anywhere unless SETUP created them.
 
   Rules for the rules:
   - A RULE is an invariant: true in every state the OP lines can reach, not a fact about one
     particular state. Good: `len(obj) <= 3`, `list(obj) == sorted(obj)`,
     `len(obj) == len(list(obj))`, `all(k in obj for k in list(obj))`. Bad: `a in obj` (a may
     never have been added), `len(obj) == 4`, `list(obj) == [1, 2]`.
+  - Prefer OPS that call the weakly tested methods above (index, count, discard, popitem,
+    expire, irange, and similar). Avoid repeating only `obj[a] = b` / `len(obj)` if those
+    methods are listed.
+  - If the constructor takes `key=`, use a tiny key in SETUP such as
+    `obj = Name(key=lambda value: -value)` so key-order behavior is exercised.
   - Use only what the documentation, the docstrings and the usual Python conventions promise.
     Do not guess. Six rules at most; fewer good rules are better than many doubtful ones.
   - OP lines may raise KeyError, IndexError or ValueError; those are ignored. A RULE that raises

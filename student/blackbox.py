@@ -32,13 +32,11 @@ from minisweagent.exceptions import LimitsExceeded
 
 import wb_core as wb
 from llm import Budget, Log, ask
+from surface import INTERESTING_DUNDERS, public_classes
 
 LINE = re.compile(r"^\s*(?:[-*]\s*)?(SETUP|OP|RULE)\s*:\s*(.+?)\s*$")
 BROKEN = {"NameError", "SyntaxError", "ImportError", "ModuleNotFoundError", "AttributeError", "TypeError",
           "UnboundLocalError", "collection", "fixture", "IndentationError"}
-INTERESTING_DUNDERS = {"__init__", "__getitem__", "__setitem__", "__delitem__", "__contains__", "__len__",
-                       "__iter__", "__reversed__", "__eq__", "__add__", "__iadd__", "__mul__", "__or__", "__and__",
-                       "__sub__", "__xor__", "__call__"}
 
 
 class Block:
@@ -112,45 +110,6 @@ def parse_blocks(reply: str | None, max_rules: int, package: str = "") -> list[B
 
 
 # ----------------------------------------------------------------------------------------------
-# The classes to test
-# ----------------------------------------------------------------------------------------------
-
-def _signature(node: ast.FunctionDef) -> str:
-    args = ast.unparse(node.args)
-    doc = ast.get_docstring(node) or ""
-    first = doc.strip().splitlines()[0] if doc.strip() else ""
-    return f"{node.name}({args})" + (f"  # {first[:100]}" if first else "")
-
-
-def public_classes(workspace: Path, package: str) -> list[dict]:
-    """Public classes of the package with their public methods (inherited ones from the package too)."""
-    found: dict[str, dict] = {}
-    for rel in wb.package_files(workspace, package):
-        try:
-            tree = ast.parse((workspace / rel).read_text())
-        except SyntaxError:
-            continue
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
-                methods = [_signature(n) for n in node.body if isinstance(n, ast.FunctionDef)
-                           and (not n.name.startswith("_") or n.name in INTERESTING_DUNDERS)]
-                bases = [ast.unparse(b).split(".")[-1] for b in node.bases]
-                found[node.name] = {"name": node.name, "file": rel, "own": methods, "bases": bases,
-                                    "header": wb.class_header(workspace, rel, node.name + ".__init__")}
-    for info in found.values():
-        methods, seen, stack = list(info["own"]), {info["name"]}, list(info["bases"])
-        while stack:
-            base = stack.pop()
-            if base in found and base not in seen:
-                seen.add(base)
-                names = {m.split("(")[0] for m in methods}
-                methods += [m for m in found[base]["own"] if m.split("(")[0] not in names]
-                stack += found[base]["bases"]
-        info["methods"] = methods[:40]
-    return list(found.values())
-
-
-# ----------------------------------------------------------------------------------------------
 # Rules to Hypothesis tests
 # ----------------------------------------------------------------------------------------------
 
@@ -205,7 +164,7 @@ def make_test_file(package: str, cls: str, functions: list[str], comments: dict[
 
 class BlackBox:
     def __init__(self, task, model, runner: wb.Runner, survey: wb.Survey, budget: Budget, *,
-                 log_dir: Path | None = None):
+                 log_dir: Path | None = None, claimed: set | None = None):
         self.task = task
         self.model = model
         self.runner = runner
@@ -219,7 +178,20 @@ class BlackBox:
         self.counter = 0
         self.accepted: list[dict] = []
         self.tried: dict[str, list[str]] = {}
+        # Spots/lines already explained by docs or protocols: skip them so tokens go to new bugs.
         self.fixed_spots: set = set()
+        self.fixed_lines: set = set()
+        for item in claimed or ():
+            if len(item) == 3:
+                file, start, end = item
+                self.fixed_spots.add((file, start, end))
+                try:
+                    text = (self.workspace / file).read_text()
+                    self.fixed_lines.add((file, text.count("\n", 0, start) + 1))
+                except OSError:
+                    pass
+            elif len(item) == 2:
+                self.fixed_lines.add((item[0], item[1]))
         self.stop = threading.Event()
 
     def _weak_count(self, cls: str) -> int:
@@ -228,6 +200,29 @@ class BlackBox:
             mutants = dict(self.survey.mutants)
         return sum(1 for mid, st in statuses.items() if st in ("survived", "uncovered")
                    and mid in mutants and mutants[mid]["function"].split(".")[0] == cls)
+
+    def _weak_methods(self, cls: str, limit: int = 8) -> list[str]:
+        """Public methods that still have surviving/uncovered mutants (survey hints for the model)."""
+        with wb.SURVEY_LOCK:
+            statuses = dict(self.survey.status)
+            mutants = dict(self.survey.mutants)
+        counts: dict[str, int] = {}
+        claimed_lines = set(self.fixed_lines)
+        for mid, st in statuses.items():
+            if st not in ("survived", "uncovered") or mid not in mutants:
+                continue
+            info = mutants[mid]
+            qual = info.get("function") or ""
+            owner = qual.split(".")[0]
+            if owner != cls:
+                continue
+            if (info.get("file"), info.get("line")) in claimed_lines:
+                continue
+            method = qual.split(".")[-1] if "." in qual else qual
+            if method.startswith("_") and method not in INTERESTING_DUNDERS:
+                continue
+            counts[method] = counts.get(method, 0) + 1
+        return [name for name, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]]
 
     def run(self) -> dict:
         started = time.time()
@@ -265,9 +260,11 @@ class BlackBox:
         base = {"project": self.task.project, "summary": self.task.summary, "package": self.runner.package}
         with self.lock:
             previous = list(self.tried.get(cls["name"], []))
+        weak = self._weak_methods(cls["name"])
         system = Template(self.config["system_template"], undefined=StrictUndefined).render(**base)
         user = Template(self.config["rules_template"], undefined=StrictUndefined).render(
-            **base, cls=cls, docs=wb.doc_excerpts(self.workspace, [cls["name"]], limit=1800), previous=previous)
+            **base, cls=cls, docs=wb.doc_excerpts(self.workspace, [cls["name"]], limit=1800),
+            previous=previous, weak_methods=weak)
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
     def process(self, cls: dict) -> None:
@@ -319,13 +316,13 @@ class BlackBox:
         broken = [n for n in failing if outcomes[n].get("type") in BROKEN]
         self.log.note(event="ran", cls=cls["name"], tests=len(functions), failing=len(failing), broken=len(broken))
         accepted, comments = [], {}
-        deadline = time.time() + 120
+        deadline = time.time() + 180
         for name in failing:
             if name in broken or time.time() > deadline:
                 continue
             nodeid = f"{target}::{name}"
             fix = wb.explain_failure(self.runner, self.survey, nodeid, now.get("lines", {}).get(nodeid, []),
-                                     max_runs=25, deadline=deadline, extra=extra)
+                                     max_runs=40, deadline=deadline, extra=extra)
             if fix is None:
                 continue
             again = wb.run_new_tests(self.runner, [target], None, extra=extra, include_workspace_tests=False,
@@ -333,10 +330,12 @@ class BlackBox:
             if again.get("results", {}).get(nodeid, {}).get("outcome") not in ("failed", "error"):
                 continue
             key = (fix.file, fix.start, fix.end)
+            line_key = (fix.file, fix.line)
             with self.lock:
-                if key in self.fixed_spots:
+                if key in self.fixed_spots or line_key in self.fixed_lines:
                     continue
                 self.fixed_spots.add(key)
+                self.fixed_lines.add(line_key)
             accepted.append(name)
             comments[name] = f"# likely bug: {fix.file}:{fix.line}  `{fix.before}`  ->  `{fix.after}`"
             self.log.note(event="accepted", test=name, fix=fix.id)
@@ -355,6 +354,6 @@ class BlackBox:
 
 
 def run_blackbox(task, model, runner: wb.Runner, survey: wb.Survey, budget: Budget, *,
-                 log_dir: Path | None = None) -> dict:
+                 log_dir: Path | None = None, claimed: set | None = None) -> dict:
     """Entry point used by agent.py."""
-    return BlackBox(task, model, runner, survey, budget, log_dir=log_dir).run()
+    return BlackBox(task, model, runner, survey, budget, log_dir=log_dir, claimed=claimed).run()

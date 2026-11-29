@@ -21,9 +21,11 @@ kept when a one-line fix makes it pass, or when the code disagrees with a docume
 
 **Public protocols.** Public methods and constructor parameters identify sequence, set, mapping,
 bounded-cache and timed-container interfaces. Their behavior is compared with trusted `list`,
-`dict`, `set` and `bisect` behavior. Cache policy checks are enabled only when the class docstring
-states the policy, and expiration checks use a controlled clock. The model supplies no expected
-values. A protocol test is still kept only when a small fix explains its failure.
+`dict`, `set` and `bisect` behavior. When a constructor accepts `key=`, a keyed variant is also
+checked. Public memoizing decorators (bare `@f`, sized `@f(maxsize=...)`, and `cache=` /
+`info=` factories) are checked the same way. Cache policy checks are enabled only when the class
+docstring states the policy, and expiration checks use a controlled clock. The model supplies no
+expected values. A protocol test is still kept only when a small fix explains its failure.
 
 **Scenarios (optional).** For each unit with weak spots the model writes a script that uses the public API
 and prints results. It writes no assertions. The computer runs the script on the current code and
@@ -40,11 +42,12 @@ false alarms without adding unique bugs, so normal submissions skip this phase. 
 to include it in an experiment.
 
 **Black-box rules.** For each public class the model lists, in a fixed line format, how to create
-an object, which operations to apply and which rules the documentation says always hold. The
-computer turns each rule into a Hypothesis test over random operation sequences. Lines that use
-names nothing defines are dropped, and a rule that cannot be evaluated in some
-state is skipped there. A failure is kept
-only if a small code change that keeps the existing tests passing explains it.
+an object, which operations to apply and which rules the documentation says always hold. The prompt
+includes survey hints: public methods that still have surviving mutants, so the model prefers OPS
+that exercise those methods (and `key=` when relevant). The computer turns each rule into a
+Hypothesis test over random operation sequences. Lines that use names nothing defines are dropped,
+and a rule that cannot be evaluated in some state is skipped there. A failure is kept only if a
+small code change that keeps the existing tests passing explains it.
 
 `llm.py` holds the shared parts: deterministic model calls, one conversation per question, a token
 cap per step, and a log of every prompt and reply (`*_log.json` next to the run's results).
